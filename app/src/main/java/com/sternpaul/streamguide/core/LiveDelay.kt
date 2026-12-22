@@ -1,10 +1,11 @@
 package com.sternpaul.streamguide.core
 
 /**
- * Optional cushion between the live edge and what is shown. Once active, the player only
- * (re)starts when this much stream is buffered, so short network drops are played out of the
- * buffer instead of freezing the picture. It switches on after a set number of stalls, so a
- * channel change still starts right away; "always" (0 stalls) starts every channel with it.
+ * Optional cushion between the live edge and what is shown, so short network drops are played
+ * out of the buffer instead of freezing the picture. Once active it fills while the channel
+ * keeps playing, by running [FILL_SPEED] slower until enough is buffered; the picture never
+ * waits for it. It switches on after a set number of stalls; "always" (0 stalls) starts every
+ * channel with it.
  */
 object LiveDelay {
     const val DEFAULT_SECONDS = 10
@@ -14,6 +15,10 @@ object LiveDelay {
 
     /** Upper bound for the in-memory stream buffer, cushion included. Nothing is written to storage. */
     const val MAX_BUFFER_BYTES = 64 * 1024 * 1024
+    /** After a stall, playback resumes with this much buffered. */
+    const val RESUME_BUFFER_MS = 3_000
+    /** Barely noticeable (pitch is kept), and gains 3 seconds of cushion per minute. */
+    const val FILL_SPEED = 0.95f
 
     fun sanitizeSeconds(seconds: Int): Int = seconds.takeIf { it in allowedSeconds } ?: DEFAULT_SECONDS
     fun sanitizeActivation(stalls: Int): Int = stalls.takeIf { it in allowedActivation } ?: DEFAULT_ACTIVATION
@@ -28,13 +33,14 @@ object LiveDelay {
     fun effectiveCushionMs(cushionMs: Int, liveWindowMs: Long?): Int =
         if (liveWindowMs == null || liveWindowMs <= 0) cushionMs else minOf(cushionMs.toLong(), liveWindowMs / 2).toInt()
 
-    /** Filling a bigger cushion takes longer; do not mistake that for a stalled stream. */
-    fun bufferingTimeoutMs(baseMs: Long, cushionMs: Int): Long = baseMs + cushionMs
-
-    fun waitingText(targetMs: Int, bufferedMs: Long): String {
-        val target = (targetMs + 999) / 1000
-        val ready = (bufferedMs / 1000).coerceIn(0, target.toLong())
-        return "Waiting ${target}s to avoid further buffering · ${ready}s ready"
+    /**
+     * Whether to play slower right now. Once full, the cushion may shrink to half before it is
+     * refilled, so the speed does not flip back and forth.
+     */
+    fun shouldFill(filling: Boolean, targetMs: Int, bufferedMs: Long, memoryFull: Boolean): Boolean = when {
+        targetMs <= 0 || memoryFull || bufferedMs >= targetMs -> false
+        filling -> true
+        else -> bufferedMs < targetMs / 2
     }
 
     fun secondsLabel(seconds: Int): String = if (seconds == 0) "Off" else "${seconds}s"

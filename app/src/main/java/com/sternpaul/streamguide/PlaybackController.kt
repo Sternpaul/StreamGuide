@@ -34,11 +34,15 @@ class PlaybackController(
     var paused by mutableStateOf(false); private set
 
     private var provider: ProviderConfig? = null
-    private var loadControl = CushionLoadControl()
+    private var allocator = PlaybackPlayerFactory.allocator()
+    private var live = true
     // Live delay for the current stream: settings read at channel start, stalls counted since.
     private var delaySeconds = 0
     private var delayActivation = LiveDelay.DEFAULT_ACTIVATION
     private var stalls = 0
+    private var cushionMs = 0
+    private var filling = false
+    private var cushionJob: Job? = null
     private var hasPlayed = false
     private var lastSeekAt = 0L
     private var url: String? = null
@@ -69,10 +73,11 @@ class PlaybackController(
                 Player.STATE_BUFFERING -> {
                     // A stall is buffering after the picture already ran, not a start or a seek.
                     if (hasPlayed && android.os.SystemClock.elapsedRealtime() - lastSeekAt > 2_000) {
-                        stalls++
-                        if (loadControl.cushionMs == 0 && LiveDelay.shouldActivate(delaySeconds, delayActivation, stalls)) {
-                            loadControl.cushionMs = delaySeconds * 1_000
-                            onError("Playback · $label", "Live delay on after $stalls stall(s) · waiting for ${delaySeconds}s of buffer")
+                        stalls++; filling = true
+                        if (cushionMs == 0 && LiveDelay.shouldActivate(delaySeconds, delayActivation, stalls)) {
+                            cushionMs = delaySeconds * 1_000
+                            startCushion()
+                            onError("Playback · $label", "Live delay on after $stalls stall(s) · building ${delaySeconds}s of buffer")
                         }
                     }
                     info = "Buffering"
@@ -95,23 +100,24 @@ class PlaybackController(
         }
     }
 
-    /** Starts [url]; calling it again for the stream that is already loaded changes nothing. */
-    fun play(url: String, label: String, provider: ProviderConfig?) {
+    /** Starts [url]; calling it again for the stream that is already loaded changes nothing. Catch-up is not [live]. */
+    fun play(url: String, label: String, provider: ProviderConfig?, live: Boolean = true) {
         if (this.url == url && this.provider == provider && player != null) return
         if (player == null || this.provider != provider) {
             this.provider = provider
             recreatePlayer()
         }
         val zapping = this.url != null
-        this.url = url; this.label = label
+        this.url = url; this.label = label; this.live = live
         cancelJobs()
         pictureRecoveries = 0
-        // Every channel starts without the cushion (unless set to "always"), so zapping stays instant.
+        // Every channel starts without the cushion, unless set to "always".
         val store = (context.applicationContext as StreamGuideApp).container.store
-        delaySeconds = store.liveDelaySeconds(); delayActivation = store.liveDelayActivation(); stalls = 0
-        loadControl.cushionMs = if (LiveDelay.shouldActivate(delaySeconds, delayActivation, 0)) delaySeconds * 1_000 else 0
+        delaySeconds = if (live) store.liveDelaySeconds() else 0; delayActivation = store.liveDelayActivation(); stalls = 0
+        cushionMs = if (LiveDelay.shouldActivate(delaySeconds, delayActivation, 0)) delaySeconds * 1_000 else 0
         retries = 0; failed = false; paused = false; diagnostic = ""; info = "Connecting…"
-        player?.stop()
+        player?.run { stop(); setPlaybackSpeed(1f) }
+        startCushion()
         // Holding Up/Down flips through channels; only the one the viewer lands on is opened.
         loadJob = scope.launch { if (zapping) delay(250); load() }
     }
@@ -126,6 +132,7 @@ class PlaybackController(
         if (url == null) return
         cancelJobs()
         retries = 0; failed = false; paused = false; diagnostic = ""; info = "Connecting…"
+        startCushion()
         load()
     }
 
@@ -154,33 +161,49 @@ class PlaybackController(
         current.clearMediaItems()
         // A reconnect starts the stream again; its first buffering is not a stall.
         hasPlayed = false
-        current.setMediaItem(PlaybackPlayerFactory.mediaItem(target, delaySeconds, alwaysDelayed = delayActivation == 0))
+        val source = if (live) PlaybackPlayerFactory.reconnectingSource(context, provider, target) { reason -> onReconnected(target, reason) } else null
+        if (source != null) current.setMediaSource(source)
+        else current.setMediaItem(PlaybackPlayerFactory.mediaItem(target, delaySeconds, alwaysDelayed = delayActivation == 0))
         current.prepare()
         current.playWhenReady = true
     }
 
     private fun recreatePlayer() {
         releasePlayer()
-        val cushion = loadControl.cushionMs
-        loadControl = CushionLoadControl().also { it.cushionMs = cushion }
-        player = PlaybackPlayerFactory.create(context, provider, loadControl).also { it.addListener(listener) }
+        allocator = PlaybackPlayerFactory.allocator()
+        player = PlaybackPlayerFactory.create(context, provider, allocator).also { it.addListener(listener) }
     }
 
-    /** Shows how far the live-delay cushion has filled; gives up like any buffering after a timeout. */
     private suspend fun watchBuffering() {
-        val timeoutMs = LiveDelay.bufferingTimeoutMs(PlaybackRecoveryPolicy.bufferingTimeoutMs, loadControl.cushionMs)
-        var waitedMs = 0L
-        while (waitedMs < timeoutMs) {
-            val current = player ?: return
-            if (current.playbackState != Player.STATE_BUFFERING) return
-            val cushion = loadControl.cushionMs
-            if (cushion > 0) {
-                val target = loadControl.effectiveCushionMs.takeIf { it > 0 } ?: cushion
-                info = LiveDelay.waitingText(target, current.totalBufferedDuration)
-            }
-            delay(500); waitedMs += 500
-        }
+        delay(PlaybackRecoveryPolicy.bufferingTimeoutMs)
         if (player?.playbackState == Player.STATE_BUFFERING) scheduleRecovery("Buffering timed out")
+    }
+
+    /** Runs a little slower until the cushion is full, instead of holding the picture for it. */
+    private fun startCushion() {
+        cushionJob?.cancel()
+        if (cushionMs <= 0) return
+        filling = true
+        cushionJob = scope.launch {
+            while (true) {
+                delay(1_000)
+                val current = player ?: continue
+                // Speed changes only while playing; a stall keeps whatever was set.
+                if (!current.isPlaying) continue
+                val window = current.duration.takeIf { current.isCurrentMediaItemLive && it != C.TIME_UNSET }
+                filling = LiveDelay.shouldFill(
+                    filling, LiveDelay.effectiveCushionMs(cushionMs, window), current.totalBufferedDuration,
+                    memoryFull = allocator.totalBytesAllocated >= LiveDelay.MAX_BUFFER_BYTES / 10 * 9
+                )
+                val speed = if (filling) LiveDelay.FILL_SPEED else 1f
+                if (current.playbackParameters.speed != speed) current.setPlaybackSpeed(speed)
+            }
+        }
+    }
+
+    /** Called on the loading thread after a dropped connection was replaced behind the buffer. */
+    private fun onReconnected(target: String, reason: String) {
+        scope.launch { if (url == target) onError("Playback · $label", "Connection dropped, reconnected in the background · $reason") }
     }
 
     /**
@@ -231,8 +254,8 @@ class PlaybackController(
     }
 
     private fun cancelJobs() {
-        loadJob?.cancel(); retryJob?.cancel(); bufferingJob?.cancel(); stableJob?.cancel(); watchdogJob?.cancel()
-        loadJob = null; retryJob = null; bufferingJob = null; stableJob = null; watchdogJob = null
+        loadJob?.cancel(); cushionJob?.cancel(); retryJob?.cancel(); bufferingJob?.cancel(); stableJob?.cancel(); watchdogJob?.cancel()
+        loadJob = null; cushionJob = null; retryJob = null; bufferingJob = null; stableJob = null; watchdogJob = null
     }
 
     private fun releasePlayer() {

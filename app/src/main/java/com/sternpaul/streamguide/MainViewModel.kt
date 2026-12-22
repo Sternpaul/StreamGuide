@@ -186,6 +186,9 @@ class MainViewModel(private val app: StreamGuideApp) : ViewModel() {
     private val store = app.container.store
     private val repository = app.container.repository
     private val http = app.container.http
+    /** One write at a time and in order, or an older channel list could overwrite a newer one. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val channelWrites = Dispatchers.IO.limitedParallelism(1)
     private var proxyTestJob: Job? = null
     private var searchJob: Job? = null
     private var playbackChannelIds: List<String> = emptyList()
@@ -545,7 +548,7 @@ class MainViewModel(private val app: StreamGuideApp) : ViewModel() {
     fun customizeChannel(id: String, name: String, group: String) = mutateChannels { list -> list.map { if (it.id == id) it.copy(customName = name.trim(), customGroup = group.trim()) else it } }
     fun hideChannel(id: String) = mutateChannels { list -> list.map { if (it.id == id) it.copy(hidden = true) else it } }
     private fun mutateChannels(change: (List<Channel>) -> List<Channel>) {
-        val changed = change(state.channels); state = state.copy(channels = changed); viewModelScope.launch(Dispatchers.IO) { store.saveChannels(changed) }
+        val changed = change(state.channels); state = state.copy(channels = changed); viewModelScope.launch(channelWrites) { store.saveChannels(changed) }
     }
 
     fun setEpgHours(hours: Int) { store.setEpgHours(hours); state = state.copy(epgHours = hours); app.scheduleEpg() }
@@ -592,7 +595,8 @@ class MainViewModel(private val app: StreamGuideApp) : ViewModel() {
     fun clearProvider() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { store.clearProvider() }
-            state = UiState(screen = AppScreen.SETUP)
+            // Proxy, PIN and playback settings outlive the playlist; show what is really stored.
+            state = loadState()
         }
     }
 }

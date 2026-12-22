@@ -21,10 +21,15 @@ class LiveDelayTest {
         assertEquals(LiveDelay.DEFAULT_SECONDS, LiveDelay.sanitizeSeconds(7))
         assertEquals(LiveDelay.DEFAULT_ACTIVATION, LiveDelay.sanitizeActivation(9))
     }
-    @Test fun bufferingTimeoutGrowsWithCushion() { assertEquals(25_000L, LiveDelay.bufferingTimeoutMs(15_000L, 10_000)) }
-    @Test fun waitingTextShowsProgress() {
-        assertEquals("Waiting 10s to avoid further buffering · 4s ready", LiveDelay.waitingText(10_000, 4_300))
-        assertEquals("Waiting 10s to avoid further buffering · 10s ready", LiveDelay.waitingText(10_000, 12_000))
+    @Test fun fillsUntilTargetThenRestsUntilHalf() {
+        assertTrue(LiveDelay.shouldFill(true, 5_000, 3_000, false))
+        assertFalse(LiveDelay.shouldFill(true, 10_000, 10_000, false))
+        assertFalse(LiveDelay.shouldFill(false, 10_000, 6_000, false))
+        assertTrue(LiveDelay.shouldFill(false, 10_000, 4_900, false))
+    }
+    @Test fun neverFillsWhenOffOrMemoryIsFull() {
+        assertFalse(LiveDelay.shouldFill(true, 0, 0, false))
+        assertFalse(LiveDelay.shouldFill(true, 30_000, 8_000, true))
     }
     @Test fun labels() {
         assertEquals("Off", LiveDelay.secondsLabel(0))

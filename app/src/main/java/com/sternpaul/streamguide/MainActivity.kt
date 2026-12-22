@@ -110,7 +110,7 @@ class MainActivity : ComponentActivity() {
     val playingUrl = state.playingUrl
     val playbackWanted = started && playingChannel != null && playingUrl != null && ScreenAwakePolicy.hostsPlayback(state.screen)
     LaunchedEffect(playbackWanted, playingUrl, state.provider) {
-        if (playbackWanted && playingUrl != null && playingChannel != null) playback.play(playingUrl, playingChannel.displayName, state.provider)
+        if (playbackWanted && playingUrl != null && playingChannel != null) playback.play(playingUrl, playingChannel.displayName, state.provider, live = playingUrl == playingChannel.url)
         else playback.stop()
     }
     var exitArmed by remember { mutableStateOf(false) }
@@ -150,7 +150,7 @@ class MainActivity : ComponentActivity() {
                 AppScreen.PLAYER -> Box(Modifier.fillMaxSize().background(Color.Black))
                 AppScreen.GUIDE -> GuideScreen(state, vm, playback, dialogOpen)
                 AppScreen.SEARCH -> SearchScreen(state, vm)
-                AppScreen.MULTIVIEW -> MultiviewScreen(state, vm)
+                AppScreen.MULTIVIEW -> if (started) MultiviewScreen(state, vm)
                 AppScreen.SETTINGS -> SettingsScreen(state, vm)
                 AppScreen.DIAGNOSTICS -> DiagnosticsScreen(state, vm)
                 AppScreen.PROXY -> ProxyScreen(state, vm)
@@ -315,7 +315,7 @@ class MainActivity : ComponentActivity() {
 @Composable private fun MultiTile(channel: Channel, provider: ProviderConfig?, active: Boolean, onActivate: () -> Unit, onRemove: () -> Unit, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     var focused by remember { mutableStateOf(false) }
-    val player = remember(channel.url, provider) { PlaybackPlayerFactory.create(context, provider).apply { setMediaItem(PlaybackPlayerFactory.mediaItem(channel.url)); volume = if(active) 1f else 0f; prepare(); playWhenReady = true } }
+    val player = remember(channel.url, provider) { PlaybackPlayerFactory.create(context, provider, bufferBytes = PlaybackPlayerFactory.MULTIVIEW_BUFFER_BYTES).apply { setMediaItem(PlaybackPlayerFactory.mediaItem(channel.url)); volume = if(active) 1f else 0f; prepare(); playWhenReady = true } }
     LaunchedEffect(active) { player.volume = if(active) 1f else 0f }
     DisposableEffect(player) { onDispose { player.release() } }
     Box(modifier.background(Color.Black).onFocusChanged { focused=it.isFocused;if(it.isFocused)onActivate() }.remoteClickable(onClick=onActivate,onLongClick=onRemove)) {

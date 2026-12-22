@@ -29,7 +29,8 @@ class PlaylistRepository(private val store: AppStore, http: HttpClients) {
             if (newPlaylist) onProgress("Different playlist detected · previous channels are archived")
             val loaded = loadChannels(provider, if (newPlaylist) emptyList() else saved, onProgress)
             require(loaded.channels.isNotEmpty()) { "The provider returned no valid live channels. Check the server address and credentials." }
-            val merged = ChannelImport.merge(saved, savedSource, store.archivedChannels(), source, loaded.channels, loaded.options)
+            fun mergeInto(current: List<Channel>) = ChannelImport.merge(current, savedSource, store.archivedChannels(), source, loaded.channels, loaded.options)
+            var merged = mergeInto(saved)
             val reconciled = merged.channels
             val report = ImportReport(
                 timeEpochMs = System.currentTimeMillis(), source = loaded.label, received = loaded.received,
@@ -57,9 +58,11 @@ class PlaylistRepository(private val store: AppStore, http: HttpClients) {
             }
             onProgress("Found $epgCount guide programmes")
             onProgress("Saving channels and guide")
+            // Favourites, order or locks changed during the long downloads must not be undone.
+            store.getChannels().let { if (it != saved) merged = mergeInto(it) }
             // Archive first: if the app dies between the two writes, nothing is forgotten.
             store.saveArchivedChannels(merged.archive)
-            store.saveChannels(reconciled)
+            store.saveChannels(merged.channels)
             store.setChannelSource(source.encode(), XtreamChannels.account(provider)?.server.orEmpty())
             store.appendImportReport(report)
             store.setLastRefresh(System.currentTimeMillis())
